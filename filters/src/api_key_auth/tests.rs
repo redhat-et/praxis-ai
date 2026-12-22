@@ -186,6 +186,35 @@ async fn valid_response_without_username_is_rejected() {
 }
 
 #[tokio::test]
+async fn reserved_identity_is_denied_on_validation_and_cache_hit() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/validate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "valid": true, "username": " SA:ci ", "groups": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!(
+        "validate_url: \"{}/validate\"\ncache_ttl_seconds: 300",
+        server.uri()
+    ))
+    .unwrap();
+    let filter = super::ApiKeyAuthFilter::from_config(&yaml).unwrap();
+    for (method, path) in [(Method::GET, "/v1/models"), (Method::POST, "/v1/messages")] {
+        let mut req = make_request(method, path);
+        req.headers.insert("x-api-key", HeaderValue::from_static("fixture"));
+        let mut ctx = make_filter_context(&req);
+        assert!(matches!(
+            filter.on_request(&mut ctx).await.unwrap(),
+            FilterAction::Reject(_)
+        ));
+        assert!(ctx.filter_metadata.get("x-tenant-username").is_none());
+    }
+}
+
+#[tokio::test]
 async fn missing_key_rejected() {
     let server = MockServer::start().await;
     let yaml: serde_yaml::Value =

@@ -607,6 +607,56 @@ async fn missing_key_id_strips_spoofed_header_without_injecting() {
 }
 
 #[tokio::test]
+async fn service_pilot_requires_fresh_admission_and_trusted_key() {
+    let (url, captured, server) =
+        mock_policy(r#"{"hasAccess":true,"allowed":true,"modelAllowed":true,"serviceAdmissionId":"decision-1"}"#);
+    let filter = build_filter_with(&url, "service_account_pilot: true\nfail_open: true\n");
+    let request = make_request(Method::POST, "/v1/chat/completions");
+    for pass in 0..3 {
+        let mut ctx = make_filter_context(&request);
+        ctx.set_metadata("x-tenant-username", "sa:ci");
+        ctx.set_metadata("model_to_provider.client_model", "model-a");
+        if pass != 0 {
+            ctx.set_metadata("api_key.id", "key-1");
+        }
+        let action = filter.on_request(&mut ctx).await.unwrap();
+        if pass == 1 {
+            assert!(matches!(action, FilterAction::Continue));
+            assert_eq!(
+                crate::events::take_state(&mut ctx)
+                    .unwrap()
+                    .service_admission_id
+                    .as_deref(),
+                Some("decision-1")
+            );
+        } else {
+            assert!(matches!(action, FilterAction::Reject(_)));
+        }
+    }
+    server.join().unwrap();
+    assert!(
+        captured
+            .lock()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("x-enmaas-service-key-id: key-1")
+    );
+}
+
+#[tokio::test]
+async fn reserved_service_accounts_never_use_human_fail_open() {
+    let filter = build_filter("http://127.0.0.1:1");
+    for name in ["sa:ci", " SA:ci ", "sa:"] {
+        let request = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = make_filter_context(&request);
+        ctx.set_metadata("x-tenant-username", name);
+        ctx.set_metadata("model_to_provider.client_model", "model-a");
+        let action = filter.on_request(&mut ctx).await.expect("policy request");
+        assert!(matches!(action, FilterAction::Reject(r) if r.status == 403));
+    }
+}
+
+#[tokio::test]
 async fn fail_open_without_identity_still_strips_client_headers() {
     let filter = build_filter("http://127.0.0.1:1");
     let mut request = make_request(Method::POST, "/v1/chat/completions");
@@ -780,7 +830,6 @@ async fn buffered_body_model_is_authoritative_when_metadata_is_absent() {
     handle.join().expect("mock policy thread");
 }
 
-
 #[tokio::test]
 async fn qos_scope_does_not_enforce_ratelimit_on_external_cluster() {
     let (policy_url, _captured, handle) = mock_policy(
@@ -874,7 +923,6 @@ async fn model_denial_remains_global_without_class_header_on_external_cluster() 
     }
     handle.join().expect("mock policy thread");
 }
-
 
 #[tokio::test]
 async fn metering_5xx_fails_open() {
@@ -1083,6 +1131,7 @@ async fn usage_report_preserves_event_authentication_and_token_counts() {
     ctx.set_metadata("token.output", "7");
     ctx.set_metadata("token.total", "18");
     let state = RequestState {
+        service_admission_id: None,
         username: "alice".to_owned(),
         group: "team".to_owned(),
         subscription: "premium".to_owned(),

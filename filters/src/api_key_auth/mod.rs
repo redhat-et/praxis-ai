@@ -106,6 +106,7 @@ pub struct ApiKeyAuthFilter {
 
     /// URL of the validation endpoint.
     validate_url: String,
+    service_account_pilot: bool,
 
     /// Header to read the API key from.
     token_header: String,
@@ -142,6 +143,7 @@ impl ApiKeyAuthFilter {
         Ok(Box::new(Self {
             client,
             validate_url: cfg.validate_url,
+            service_account_pilot: cfg.service_account_pilot,
             token_header: cfg.token_header.to_lowercase(),
             cache_ttl: Duration::from_secs(cfg.cache_ttl_seconds),
             cache_max_entries: cfg.cache_max_entries,
@@ -241,9 +243,27 @@ impl HttpFilter for ApiKeyAuthFilter {
                 return Ok(reject_unauthorized("invalid API key"));
             };
             debug!(username = %validated.username, "key validated");
-            self.cache_put(key_hash, validated.clone()).await;
+            if !validated.username.starts_with("sa:") {
+                self.cache_put(key_hash, validated.clone()).await;
+            }
             validated
         };
+
+        if identity.username.trim().to_ascii_lowercase().starts_with("sa-policy:") {
+            return Ok(reject_unauthorized("billing identities cannot authenticate"));
+        }
+        // During namespace reservation, deny both fresh and cached workload
+        // identities before catalog shortcuts or listeners without policy.
+        if identity
+            .username
+            .trim()
+            .get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case("sa:"))
+        {
+            if !self.service_account_pilot || !identity.username.starts_with("sa:") || identity.key_id.is_none() {
+                return Ok(reject_unauthorized("service accounts are disabled"));
+            }
+        }
 
         // 4. Strip the API key header.
         if let Ok(name) = http::HeaderName::from_bytes(self.token_header.as_bytes()) {

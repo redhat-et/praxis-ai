@@ -259,7 +259,12 @@ impl EnmaasPolicyFilter {
         );
     }
 
-    async fn fetch_decision(&self, username: &str, model: &str) -> Result<PolicyDecision, String> {
+    async fn fetch_decision(
+        &self,
+        username: &str,
+        model: &str,
+        key_id: Option<&str>,
+    ) -> Result<(PolicyDecision, Option<String>), String> {
         let customer = utf8_percent_encode(username, PATH_SEGMENT);
         let feature = utf8_percent_encode(&self.config.metering_feature_key, PATH_SEGMENT);
         let model_value = utf8_percent_encode(model, QUERY_VALUE);
@@ -269,6 +274,12 @@ impl EnmaasPolicyFilter {
         );
 
         let mut headers = http::HeaderMap::new();
+        if let Some(id) = key_id {
+            headers.insert(
+                "x-enmaas-service-key-id",
+                HeaderValue::from_str(id).map_err(|_| "invalid key id")?,
+            );
+        }
         if let Some(token) = &self.metering_auth_token {
             headers.insert(AUTHORIZATION, token.clone());
         }
@@ -295,11 +306,24 @@ impl EnmaasPolicyFilter {
 
         let entitlement: MeteringEntitlement = serde_json::from_slice(&response.body)
             .map_err(|error| format!("metering response was not valid JSON: {error}"))?;
-        Ok(entitlement.into_decision(
-            &self.config.default_class,
-            &self.config.key_alias_premium,
-            &self.config.key_alias_main,
-            &self.config.key_alias_ratelimit,
+        let admission = entitlement.service_admission_id.clone();
+        if key_id.is_some()
+            && entitlement.allowed != Some(false)
+            && (entitlement.allowed != Some(true)
+                || !entitlement.has_access
+                || !entitlement.model_allowed
+                || admission.as_deref().is_none_or(str::is_empty))
+        {
+            return Err("missing service admission".into());
+        }
+        Ok((
+            entitlement.into_decision(
+                &self.config.default_class,
+                &self.config.key_alias_premium,
+                &self.config.key_alias_main,
+                &self.config.key_alias_ratelimit,
+            ),
+            admission,
         ))
     }
 
@@ -478,6 +502,17 @@ impl HttpFilter for EnmaasPolicyFilter {
             return Ok(reject_unavailable("identity is unavailable"));
         }
 
+        // Reserve workload identities before the human decision cache and
+        // fail-open callout. Keep this guard during rollback until all SA
+        // keys have been reconciled and revoked.
+        let service = username.trim().get(..3).is_some_and(|p| p.eq_ignore_ascii_case("sa:"));
+        if service && !self.config.service_account_pilot {
+            return Ok(reject_model(
+                &self.config.default_class,
+                self.applies_to_qos_cluster(ctx),
+            ));
+        }
+
         let group = ctx
             .get_metadata(&self.config.group_metadata)
             .unwrap_or_default()
@@ -504,12 +539,34 @@ impl HttpFilter for EnmaasPolicyFilter {
             .unwrap_or_default()
             .to_owned();
 
-        let action = if let Some(decision) = self.cached(&cache_key).await {
+        let mut service_admission_id = None;
+        let action = if service {
+            let Some(key_id) = ctx
+                .get_metadata(API_KEY_ID_METADATA)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                return Ok(reject_unavailable("service key identity unavailable"));
+            };
+            if model.is_empty() {
+                return Ok(reject_model(
+                    &self.config.default_class,
+                    self.applies_to_qos_cluster(ctx),
+                ));
+            }
+            match Box::pin(self.fetch_decision(&username, &model, Some(&key_id))).await {
+                Ok((decision, admission)) => {
+                    service_admission_id = admission;
+                    self.apply_decision(ctx, &decision, &username, false)
+                },
+                Err(_) => reject_unavailable("service authorization unavailable"),
+            }
+        } else if let Some(decision) = self.cached(&cache_key).await {
             self.apply_decision(ctx, &decision, &username, true)
         } else {
             counter!("enmaas_policy_cache_requests_total", "result" => "miss").increment(1);
-            match Box::pin(self.fetch_decision(&username, &model)).await {
-                Ok(decision) => {
+            match Box::pin(self.fetch_decision(&username, &model, None)).await {
+                Ok((decision, _)) => {
                     self.store(cache_key, decision.clone()).await;
                     self.apply_decision(ctx, &decision, &username, false)
                 },
@@ -532,6 +589,7 @@ impl HttpFilter for EnmaasPolicyFilter {
             store_state(
                 ctx,
                 RequestState {
+                    service_admission_id,
                     username,
                     group,
                     subscription,

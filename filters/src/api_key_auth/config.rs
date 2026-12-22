@@ -22,6 +22,9 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ApiKeyAuthConfig {
+    /// Enable only on a listener with the matching EnMaaS policy filter.
+    #[serde(default)]
+    pub service_account_pilot: bool,
     /// URL of the key validation endpoint.
     pub validate_url: String,
 
