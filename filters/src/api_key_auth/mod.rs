@@ -106,6 +106,7 @@ pub struct ApiKeyAuthFilter {
 
     /// URL of the validation endpoint.
     validate_url: String,
+    /// Allow canonical service identities with a validated key ID.
     service_account_pilot: bool,
 
     /// Header to read the API key from.
@@ -176,11 +177,20 @@ impl ApiKeyAuthFilter {
         cache.insert(key_hash, identity);
     }
 
+    /// Resolve the key, keeping workload credentials out of the human cache.
+    async fn resolve_identity(&self, key: &str) -> Option<CachedIdentity> {
+        let key_hash = Self::hash_key(key);
+        if let Some(identity) = self.cache_get(key_hash).await {
+            return Some(identity);
+        }
+        let identity = self.validate_key(key).await?;
+        if !identity.username.starts_with("sa:") {
+            self.cache_put(key_hash, identity.clone()).await;
+        }
+        Some(identity)
+    }
+
     /// Call the validation endpoint.
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "the validation callout has explicit fail-closed stages"
-    )]
     async fn validate_key(&self, key: &str) -> Option<CachedIdentity> {
         let body = serde_json::json!({"key": key});
 
@@ -231,22 +241,8 @@ impl HttpFilter for ApiKeyAuthFilter {
             return Ok(reject_unauthorized("empty API key"));
         }
 
-        let key_hash = Self::hash_key(key);
-
-        // 2. Check cache.
-        let identity = if let Some(cached) = self.cache_get(key_hash).await {
-            debug!(username = %cached.username, "cache hit");
-            cached
-        } else {
-            // 3. Cache miss — call validation endpoint.
-            let Some(validated) = self.validate_key(key).await else {
-                return Ok(reject_unauthorized("invalid API key"));
-            };
-            debug!(username = %validated.username, "key validated");
-            if !validated.username.starts_with("sa:") {
-                self.cache_put(key_hash, validated.clone()).await;
-            }
-            validated
+        let Some(identity) = self.resolve_identity(key).await else {
+            return Ok(reject_unauthorized("invalid API key"));
         };
 
         if identity.username.trim().to_ascii_lowercase().starts_with("sa-policy:") {
@@ -259,10 +255,9 @@ impl HttpFilter for ApiKeyAuthFilter {
             .trim()
             .get(..3)
             .is_some_and(|p| p.eq_ignore_ascii_case("sa:"))
+            && (!self.service_account_pilot || !identity.username.starts_with("sa:") || identity.key_id.is_none())
         {
-            if !self.service_account_pilot || !identity.username.starts_with("sa:") || identity.key_id.is_none() {
-                return Ok(reject_unauthorized("service accounts are disabled"));
-            }
+            return Ok(reject_unauthorized("service accounts are disabled"));
         }
 
         // 4. Strip the API key header.

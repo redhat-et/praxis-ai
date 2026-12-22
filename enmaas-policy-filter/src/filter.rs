@@ -277,7 +277,7 @@ impl EnmaasPolicyFilter {
         if let Some(id) = key_id {
             headers.insert(
                 "x-enmaas-service-key-id",
-                HeaderValue::from_str(id).map_err(|_| "invalid key id")?,
+                HeaderValue::from_str(id).map_err(|err| format!("invalid key id: {err}"))?,
             );
         }
         if let Some(token) = &self.metering_auth_token {
@@ -325,6 +325,25 @@ impl EnmaasPolicyFilter {
             ),
             admission,
         ))
+    }
+
+    async fn authorize_service(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        username: &str,
+        model: &str,
+    ) -> (FilterAction, Option<String>) {
+        let Some(key_id) = ctx
+            .get_metadata(API_KEY_ID_METADATA)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return (reject_unavailable("service key identity unavailable"), None);
+        };
+        match Box::pin(self.fetch_decision(username, model, Some(&key_id))).await {
+            Ok((decision, admission)) => (self.apply_decision(ctx, &decision, username, false), admission),
+            Err(_) => (reject_unavailable("service authorization unavailable"), None),
+        }
     }
 
     fn apply_decision(
@@ -522,7 +541,7 @@ impl HttpFilter for EnmaasPolicyFilter {
             .unwrap_or_default()
             .to_owned();
         let model = self.resolve_model(ctx);
-        if model.is_empty() && !self.config.allow_missing_model {
+        if model.is_empty() && (service || !self.config.allow_missing_model) {
             return Ok(reject_model(
                 &self.config.default_class,
                 self.applies_to_qos_cluster(ctx),
@@ -541,26 +560,9 @@ impl HttpFilter for EnmaasPolicyFilter {
 
         let mut service_admission_id = None;
         let action = if service {
-            let Some(key_id) = ctx
-                .get_metadata(API_KEY_ID_METADATA)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-            else {
-                return Ok(reject_unavailable("service key identity unavailable"));
-            };
-            if model.is_empty() {
-                return Ok(reject_model(
-                    &self.config.default_class,
-                    self.applies_to_qos_cluster(ctx),
-                ));
-            }
-            match Box::pin(self.fetch_decision(&username, &model, Some(&key_id))).await {
-                Ok((decision, admission)) => {
-                    service_admission_id = admission;
-                    self.apply_decision(ctx, &decision, &username, false)
-                },
-                Err(_) => reject_unavailable("service authorization unavailable"),
-            }
+            let (action, admission) = Box::pin(self.authorize_service(ctx, &username, &model)).await;
+            service_admission_id = admission;
+            action
         } else if let Some(decision) = self.cached(&cache_key).await {
             self.apply_decision(ctx, &decision, &username, true)
         } else {
