@@ -9,6 +9,7 @@ Validates API keys against an external service and injects verified identity int
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
+| `service_account_pilot` | bool | no | Enable only on a listener with the matching `enmaas_policy` filter. |
 | `validate_url` | string | yes | URL of the key validation endpoint. |
 | `token_header` | string | no | Header to read the API key from. |
 | `cache_ttl_seconds` | integer | no | How long to cache valid keys (seconds). |
