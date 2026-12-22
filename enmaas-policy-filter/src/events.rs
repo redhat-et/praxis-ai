@@ -37,6 +37,7 @@ const META_TOKEN_CACHE_WRITE: &str = "token.cache_write";
 const META_TOKEN_REASONING: &str = "token.reasoning";
 
 pub(crate) struct RequestState {
+    pub service_admission_id: Option<String>,
     pub username: String,
     pub group: String,
     pub subscription: String,
@@ -108,6 +109,11 @@ impl EventReporter {
             }
         });
 
+        if let Some(id) = &state.service_admission_id
+            && let Some(data) = event.get_mut("data").and_then(serde_json::Value::as_object_mut)
+        {
+            data.insert("service_admission_id".to_owned(), json!(id));
+        }
         if state.is_error {
             if let Some(data) = event.get_mut("data").and_then(serde_json::Value::as_object_mut) {
                 data.insert("status_code".to_owned(), json!(state.response_status));

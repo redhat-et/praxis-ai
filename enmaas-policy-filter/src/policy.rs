@@ -68,6 +68,8 @@ fn default_class() -> String {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MeteringEntitlement {
+    #[serde(default)]
+    pub service_admission_id: Option<String>,
     pub has_access: bool,
     #[serde(default = "default_true")]
     pub model_allowed: bool,

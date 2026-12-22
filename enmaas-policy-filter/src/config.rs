@@ -61,6 +61,8 @@ pub(crate) enum CredentialMode {
 #[serde(deny_unknown_fields)]
 pub(crate) struct EnmaasPolicyConfig {
     #[serde(default)]
+    pub service_account_pilot: bool,
+    #[serde(default)]
     pub allow_private_endpoint: bool,
 
     #[serde(default = "default_timeout_seconds")]
